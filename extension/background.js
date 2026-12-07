@@ -272,47 +272,141 @@ function relayFetch(url, init) {
   return fetch(url, withZoteroAllowedRequest(init));
 }
 
+function relayFetchWithTimeout(url, init = {}, timeoutMs = 1000) {
+  if (typeof AbortController !== "function" || !(timeoutMs > 0)) {
+    return relayFetch(url, init);
+  }
+  const controller = new AbortController();
+  const externalSignal = init?.signal;
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", () => controller.abort(), { once: true });
+    }
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return relayFetch(url, { ...init, signal: controller.signal }).finally(() => {
+    clearTimeout(timer);
+  });
+}
+
 // Zotero's HTTP server port can vary (23119-23128). Discover the actual port.
+const PORT_DISCOVERY_TIMEOUT_MS = 500;
+const PORT_DISCOVERY_BACKOFF_BASE_MS = 10_000;
+const PORT_DISCOVERY_BACKOFF_MAX_MS = 60_000;
 let _portDiscoveryInFlight = false;
-async function discoverZoteroPort() {
+let _consecutiveDiscoveryFailures = 0;
+let _nextDiscoveryAllowedAt = 0;
+
+async function probeRelayCandidate(candidateServer, signal) {
+  const res = await relayFetchWithTimeout(
+    `${candidateServer}/debug`,
+    { signal },
+    PORT_DISCOVERY_TIMEOUT_MS,
+  );
+  if (!res.ok) return null;
+  const data = await res.json();
+  // Verify this is actually our relay, not Zotero returning generic text
+  if (data && typeof data.status === "string") {
+    return candidateServer;
+  }
+  return null;
+}
+
+async function discoverZoteroPort(options = {}) {
   if (_portDiscoveryInFlight) return;
+  const force = options?.force === true;
+  if (!force && !zoteroConnected && Date.now() < _nextDiscoveryAllowedAt) {
+    return;
+  }
   _portDiscoveryInFlight = true;
   try {
     const previousServer = SERVER;
+    const allCandidates = [];
     for (const host of RELAY_HOSTS) {
       for (let port = 23119; port <= 23128; port++) {
-        try {
-          const candidateServer = `http://${host}:${port}/llm-for-zotero/webchat`;
-          const res = await relayFetch(`${candidateServer}/debug`);
-          if (!res.ok) continue;
-          const data = await res.json();
-          // Verify this is actually our relay, not Zotero returning generic text
-          if (data && typeof data.status === "string") {
-            SERVER = candidateServer;
-            lastSuccessfulContact = Date.now();
-
-            const wasConnected = zoteroConnected;
-            zoteroConnected = true;
-
-            if (SERVER !== previousServer) {
-              console.log(`[sync-zotero] Found Zotero server at ${host}:${port} (relay changed)`);
-              resetExtensionState();
-            } else if (!wasConnected) {
-              console.log(`[sync-zotero] Reconnected to Zotero server at ${host}:${port}`);
-              resetExtensionState();
-            } else {
-              console.log(`[sync-zotero] Found Zotero server at ${host}:${port}`);
-            }
-            // A Zotero restart clears the relay's in-memory capability status
-            // even when it comes back on the same port. Publish a fresh status
-            // immediately instead of waiting for an MV3 timer that may have
-            // been suspended with the service worker.
-            await heartbeat();
-            return;
-          }
-        } catch { /* try next host/port */ }
+        allCandidates.push(`http://${host}:${port}/llm-for-zotero/webchat`);
       }
     }
+
+    // Fast path: probe the last-known server first before fanning out.
+    let foundServer = null;
+    if (previousServer) {
+      try {
+        foundServer = await probeRelayCandidate(previousServer);
+      } catch { /* fall through to parallel scan */ }
+    }
+
+    // Parallel scan across remaining host:port candidates with short timeout.
+    if (!foundServer) {
+      const remaining = allCandidates.filter((c) => c !== previousServer);
+      const scanController =
+        typeof AbortController === "function" ? new AbortController() : null;
+      try {
+        foundServer = await new Promise((resolve) => {
+          let pending = remaining.length;
+          if (pending === 0) {
+            resolve(null);
+            return;
+          }
+          let settled = false;
+          for (const candidate of remaining) {
+            probeRelayCandidate(candidate, scanController?.signal)
+              .then((hit) => {
+                if (!settled && hit) {
+                  settled = true;
+                  scanController?.abort();
+                  resolve(hit);
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                pending -= 1;
+                if (!settled && pending === 0) {
+                  resolve(null);
+                }
+              });
+          }
+        });
+      } finally {
+        scanController?.abort();
+      }
+    }
+
+    if (foundServer) {
+      SERVER = foundServer;
+      lastSuccessfulContact = Date.now();
+      _consecutiveDiscoveryFailures = 0;
+      _nextDiscoveryAllowedAt = 0;
+
+      const wasConnected = zoteroConnected;
+      zoteroConnected = true;
+
+      const label = foundServer.replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+      if (SERVER !== previousServer) {
+        console.log(`[sync-zotero] Found Zotero server at ${label} (relay changed)`);
+        resetExtensionState();
+      } else if (!wasConnected) {
+        console.log(`[sync-zotero] Reconnected to Zotero server at ${label}`);
+        resetExtensionState();
+      } else {
+        console.log(`[sync-zotero] Found Zotero server at ${label}`);
+      }
+      // A Zotero restart clears the relay's in-memory capability status
+      // even when it comes back on the same port. Publish a fresh status
+      // immediately instead of waiting for an MV3 timer that may have
+      // been suspended with the service worker.
+      await heartbeat();
+      return;
+    }
+
+    _consecutiveDiscoveryFailures += 1;
+    const backoffMs = Math.min(
+      PORT_DISCOVERY_BACKOFF_MAX_MS,
+      PORT_DISCOVERY_BACKOFF_BASE_MS * (2 ** Math.min(_consecutiveDiscoveryFailures - 1, 3)),
+    );
+    _nextDiscoveryAllowedAt = Date.now() + backoffMs;
     if (zoteroConnected) {
       zoteroConnected = false;
       console.warn("[sync-zotero] Lost connection to Zotero server");
@@ -338,11 +432,22 @@ function resetExtensionState() {
 }
 
 // Heartbeat: checks connectivity and triggers port rediscovery when needed
-async function heartbeat() {
+let _heartbeatInFlight = null;
+function heartbeat() {
+  if (_heartbeatInFlight) return _heartbeatInFlight;
+  _heartbeatInFlight = runHeartbeat().finally(() => {
+    _heartbeatInFlight = null;
+  });
+  return _heartbeatInFlight;
+}
+
+async function runHeartbeat() {
   try {
-    const res = await relayFetch(`${SERVER}/heartbeat`);
+    const res = await relayFetchWithTimeout(`${SERVER}/heartbeat`, {}, 2000);
     if (res.ok) {
       lastSuccessfulContact = Date.now();
+      _consecutiveDiscoveryFailures = 0;
+      _nextDiscoveryAllowedAt = 0;
       // Update activeTarget from relay if provided
       try {
         const hb = await res.clone().json();
@@ -436,7 +541,7 @@ async function heartbeat() {
 }
 
 // Discover port on startup and run heartbeat periodically
-discoverZoteroPort();
+discoverZoteroPort({ force: true });
 setInterval(heartbeat, HEARTBEAT_INTERVAL_MS);
 
 // --- keepalive: keep the MV3 service worker warm ---------------------------
@@ -839,14 +944,16 @@ chrome.alarms.create("pollAlarm", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "pollAlarm") {
     heartbeat();
-    pollForQuery();
-    pollForCommand();
+    if (zoteroConnected) {
+      pollForQuery();
+      pollForCommand();
+    }
   }
 });
 
 // Clean initialization after browser restart
 chrome.runtime.onStartup.addListener(() => {
-  loadPersistedState().then(() => discoverZoteroPort());
+  loadPersistedState().then(() => discoverZoteroPort({ force: true }));
 });
 
 // Adaptive polling: 500ms when active, 2000ms when idle (saves CPU/network)
@@ -856,17 +963,22 @@ const IDLE_POLL_INTERVAL_MS = 2000;
 function adaptivePoll() {
   const isActive = pipelineRunning || (Date.now() - lastQueryActivity < 30_000);
   const interval = isActive ? RELAY_POLL_INTERVAL_MS : IDLE_POLL_INTERVAL_MS;
-  pollForQuery();
-  pollForCommand();
-  pollForStop();
+  if (zoteroConnected) {
+    pollForQuery();
+    pollForCommand();
+    pollForStop();
+  }
   setTimeout(adaptivePoll, interval);
 }
 setTimeout(adaptivePoll, RELAY_POLL_INTERVAL_MS);
 
 // Poll for stop signal — runs even during active pipeline (unlike pollForCommand)
+let _pollStopInFlight = false;
 async function pollForStop() {
   if (!pipelineRunning) return; // only needed during active generation
   if (!zoteroConnected) return;
+  if (_pollStopInFlight) return;
+  _pollStopInFlight = true;
   try {
     const data = await relayFetch(`${SERVER}/poll_stop`).then(r => r.json());
     const stopMatchesActiveAttempt = shared.stopSignalMatchesActiveAttempt(
@@ -887,7 +999,9 @@ async function pollForStop() {
         },
       );
     }
-  } catch (_) {}
+  } catch (_) {} finally {
+    _pollStopInFlight = false;
+  }
 }
 
 /**
@@ -950,9 +1064,12 @@ async function scrapeDeepSeekHistory(siteConfig, historyStartedAt) {
   });
 }
 
+let _pollCommandInFlight = false;
 async function pollForCommand() {
   if (pipelineRunning) return;
   if (!zoteroConnected) return;
+  if (_pollCommandInFlight) return;
+  _pollCommandInFlight = true;
   try {
     const data = await relayFetch(`${SERVER}/poll_command`).then(r => r.json());
     // Update activeTarget from relay — clear stale tab if target changed
@@ -1133,6 +1250,8 @@ async function pollForCommand() {
     }
   } catch (_) {
     // Server not running — ignore
+  } finally {
+    _pollCommandInFlight = false;
   }
 }
 
@@ -1158,10 +1277,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((err) => console.warn("[sync-zotero] History update failed:", err.message));
   }
 });
+let _pollQueryInFlight = false;
 async function pollForQuery() {
   if (pipelineRunning) return;
   if (!zoteroConnected) return;
-
+  if (_pollQueryInFlight) return;
+  _pollQueryInFlight = true;
   try {
     const data = await serverGet("/poll_query");
 
@@ -1185,6 +1306,8 @@ async function pollForQuery() {
     if (!err.message.includes("Failed to fetch") && !err.message.includes("NetworkError")) {
       broadcastStatus("error", err.message);
     }
+  } finally {
+    _pollQueryInFlight = false;
   }
 }
 

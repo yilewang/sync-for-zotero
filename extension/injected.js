@@ -21,6 +21,7 @@
   ) {
     window.__syncZoteroComposerBridgeVersion = COMPOSER_BRIDGE_VERSION;
     window.addEventListener("message", async (event) => {
+      if (event.source && event.source !== window) return;
       const payload = event.data;
       if (
         !payload ||
@@ -100,6 +101,12 @@
         window.__syncZoteroLastComposerBridge,
       ].slice(-12);
 
+      const targetOrigin =
+        typeof window.location?.origin === "string" &&
+        window.location.origin &&
+        window.location.origin !== "null"
+          ? window.location.origin
+          : "*";
       window.postMessage({
         source: "sync-zotero-page",
         type: "SYNC_ZOTERO_SET_COMPOSER_TEXT_RESULT_V2",
@@ -108,7 +115,7 @@
         pasteAccepted,
         actualText,
         error,
-      }, "*");
+      }, targetOrigin);
     });
   }
 
