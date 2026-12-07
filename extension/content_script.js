@@ -6768,11 +6768,15 @@ async function _doScrapeHistory(options = {}) {
   }
 
   if (!Array.isArray(history)) {
-    const attempts = isDeepSeek ? 4 : 2;
-    const initialDelayMs = isDeepSeek ? 600 : 150;
+    const isExplicitScrape = options.force === true || minCapturedAt > 0;
+    const isFastAutoRescrape = !isExplicitScrape && Boolean(lastHistoryJson);
+    const attempts = isFastAutoRescrape ? 1 : (isDeepSeek ? 4 : 2);
+    const initialDelayMs = isFastAutoRescrape ? 0 : (isDeepSeek ? 600 : 150);
     const retryDelayMs = isDeepSeek ? 700 : 300;
 
-    await workerSleep(initialDelayMs);
+    if (initialDelayMs > 0) {
+      await workerSleep(initialDelayMs);
+    }
 
     history = [];
     let deepSeekRootSeen = false;
@@ -6853,16 +6857,64 @@ async function _doScrapeHistory(options = {}) {
 }
 
 function shouldAutoScrapeHistory() {
+  if (document.hidden) return false;
   if (SITE_ADAPTER?.siteId === "gemini") return false;
   if (SITE_ADAPTER?.siteId !== "deepseek") return true;
   return !getCurrentChatId();
 }
 
-// Scrape every 2 seconds
-setInterval(() => {
-  if (!shouldAutoScrapeHistory()) return;
-  void scrapeHistory();
-}, 2000);
+// Event-driven sidebar history scraping:
+// Observe the sidebar <nav> with debounce instead of polling every 2s, pause
+// while hidden, and keep a low-frequency 15s fallback for SPA nav swaps.
+(function startAutoHistoryScraper() {
+  const DEBOUNCE_MS = 750;
+  const FALLBACK_INTERVAL_MS = 15_000;
+  let debounceTimer = null;
+  let observedNav = null;
+  let navObserver = null;
+
+  const scheduleAutoScrape = (delayMs = DEBOUNCE_MS) => {
+    if (!shouldAutoScrapeHistory()) return;
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      if (!shouldAutoScrapeHistory()) return;
+      void scrapeHistory();
+    }, delayMs);
+  };
+
+  const attachSidebarObserver = () => {
+    if (typeof MutationObserver !== "function") return;
+    const nav = document.querySelector("nav");
+    if (nav === observedNav) return;
+    if (navObserver) {
+      navObserver.disconnect();
+      navObserver = null;
+    }
+    observedNav = nav;
+    if (!nav) return;
+    navObserver = new MutationObserver(() => {
+      scheduleAutoScrape(DEBOUNCE_MS);
+    });
+    navObserver.observe(nav, { childList: true, subtree: true });
+  };
+
+  attachSidebarObserver();
+  scheduleAutoScrape(500);
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      attachSidebarObserver();
+      scheduleAutoScrape(250);
+    }
+  }, { passive: true });
+
+  setInterval(() => {
+    attachSidebarObserver();
+    if (!shouldAutoScrapeHistory()) return;
+    void scrapeHistory();
+  }, FALLBACK_INTERVAL_MS);
+})();
 
 async function handleDeleteChat(chatId) {
   // Find the exact link in the sidebar
